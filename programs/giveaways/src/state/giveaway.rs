@@ -208,13 +208,17 @@ impl Giveaway {
         current_time >= self.upload_start_unix && current_time < self.upload_deadline_unix
     }
 
-    /// Check if giveaway is ready for settlement
-    pub fn is_ready_for_settlement(&self, current_time: i64) -> bool {
-        // Settlement ready if upload window elapsed OR all participants attested
+    /// Returns true once reveal publication may begin.
+    pub fn reveal_publication_allowed(&self, current_time: i64) -> bool {
         let upload_elapsed = current_time >= self.upload_deadline_unix;
-        let all_attested =
-            self.participants_count > 0 && self.attested_count == self.participants_count;
-        upload_elapsed || all_attested || self.uploads_complete
+        let eligible_count = self.get_eligible_participants_count();
+        let all_eligible_attested = eligible_count > 0 && self.attested_count == eligible_count;
+        upload_elapsed || all_eligible_attested
+    }
+
+    /// Check if giveaway is ready to enter settlement or remediation.
+    pub fn is_ready_for_settlement(&self, current_time: i64) -> bool {
+        self.reveal_publication_allowed(current_time)
     }
 
     /// Get current phase as string
@@ -516,5 +520,31 @@ mod tests {
         giveaway.disqualify_participant().unwrap();
         assert_eq!(giveaway.disqualified_count, beyond_u32);
         assert_eq!(giveaway.get_eligible_participants_count(), 0);
+    }
+
+    #[test]
+    fn partial_reveal_upload_does_not_enable_early_settlement() {
+        let mut giveaway = test_giveaway();
+        giveaway.upload_deadline_unix = 200;
+        giveaway.participants_count = 3;
+        giveaway.attested_count = 1;
+        giveaway.provider_uploaded_count = 1;
+        giveaway.uploads_complete = true;
+
+        assert!(!giveaway.reveal_publication_allowed(150));
+        assert!(!giveaway.is_ready_for_settlement(150));
+        assert!(giveaway.is_ready_for_settlement(200));
+    }
+
+    #[test]
+    fn all_eligible_attestations_enable_early_publication() {
+        let mut giveaway = test_giveaway();
+        giveaway.upload_deadline_unix = 200;
+        giveaway.participants_count = 3;
+        giveaway.disqualified_count = 1;
+        giveaway.attested_count = 2;
+
+        assert!(giveaway.reveal_publication_allowed(150));
+        assert!(giveaway.is_ready_for_settlement(150));
     }
 }

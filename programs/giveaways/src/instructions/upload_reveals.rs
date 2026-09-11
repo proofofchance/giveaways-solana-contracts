@@ -34,6 +34,7 @@ pub struct UploadReveals<'info> {
     #[account(
         mut,
         constraint = !giveaway.settled @ GiveawayError::GiveawayAlreadySettled,
+        constraint = giveaway.config == config.key() @ GiveawayError::InvalidAccount,
     )]
     pub giveaway: Account<'info, Giveaway>,
 
@@ -52,14 +53,10 @@ pub fn process(ctx: Context<UploadReveals>, reveals: Vec<RevealData>) -> Result<
         GiveawayError::InvalidInstruction
     );
 
-    // Reveals can be uploaded once the upload phase has started. They may also
-    // be uploaded immediately when all participants have attested. After the
-    // upload deadline, omitted attested reveals can be included by any signer
-    // during remediation.
-    let upload_started = clock.unix_timestamp >= giveaway.upload_start_unix;
+    // Keep provider-held reveals private until the upload deadline, unless all
+    // eligible participants have already attested. After the deadline, omitted
+    // attested reveals can be included by any signer during remediation.
     let upload_elapsed = clock.unix_timestamp >= giveaway.upload_deadline_unix;
-    let all_attested =
-        giveaway.participants_count > 0 && giveaway.attested_count == giveaway.participants_count;
     let is_authority = uploader.key() == config.authority;
     let can_remediate = !is_authority
         && upload_elapsed
@@ -87,8 +84,8 @@ pub fn process(ctx: Context<UploadReveals>, reveals: Vec<RevealData>) -> Result<
     }
 
     require!(
-        upload_started || all_attested,
-        GiveawayError::UploadWindowNotStarted
+        giveaway.reveal_publication_allowed(clock.unix_timestamp),
+        GiveawayError::RevealPublicationNotReady
     );
     require!(!giveaway.winners_computed, GiveawayError::WinnersLocked);
 
@@ -127,9 +124,12 @@ pub fn process(ctx: Context<UploadReveals>, reveals: Vec<RevealData>) -> Result<
         );
 
         // Deserialize participant account
-        let mut participant_data = &participant_info.data.borrow()[..];
-        let mut participant = Participant::try_deserialize(&mut participant_data)
-            .map_err(|_| GiveawayError::AccountNotInitialized)?;
+        let mut participant = {
+            let account_data = participant_info.data.borrow();
+            let mut participant_data = &account_data[..];
+            Participant::try_deserialize(&mut participant_data)
+                .map_err(|_| GiveawayError::AccountNotInitialized)?
+        };
 
         assert_pda_owned(
             ctx.program_id,
@@ -166,10 +166,11 @@ pub fn process(ctx: Context<UploadReveals>, reveals: Vec<RevealData>) -> Result<
         );
 
         let plaintext = build_reveal_plaintext(&reveal.lucky_words, &reveal.salt)?;
-        reveal_digests.push(compute_reveal_digest(&participant.wallet, &plaintext));
+        let reveal_digest = compute_reveal_digest(&participant.wallet, &plaintext);
+        reveal_digests.push(reveal_digest);
 
         // Mark reveal as included and write back.
-        participant.mark_reveal_included(clock.unix_timestamp);
+        participant.include_verified_reveal(reveal_digest, clock.unix_timestamp);
 
         let mut account_data = participant_info.data.borrow_mut();
         account_data.fill(0);

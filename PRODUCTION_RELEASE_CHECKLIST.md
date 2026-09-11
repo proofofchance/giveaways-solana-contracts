@@ -90,12 +90,23 @@ verify the upgrade authority immediately after deployment.
 
 ## Contract Invariants
 
-- Participation has no product-level participant cap.
-- Winner finalization is chunked through `FinalizationLedger`.
-- The final chunk requires `processed_count == provider_uploaded_count`.
-- Participant finalization inclusion is versioned to prevent duplicate chunk
-  inclusion.
-- Winner selection uses deterministic top-K ranking from the final reveal seed.
+- Participation is capped at 4,096 participants per giveaway.
+- Participants can enter the reveal set with either a relayable provider receipt
+  or a participant-signed direct reveal.
+- Winner finalization is chunked through fixed-size `FinalizationLedger` passes.
+- Every winner-finalization chunk requires the configured service-provider
+  authority signature; an arbitrary fee payer cannot start or advance it.
+- Provider-held reveal batches cannot be published before the upload deadline
+  unless every non-disqualified participant has already attested.
+- A partial state where all currently attested reveals are included does not end
+  the remaining participants' attestation window or make settlement ready.
+- Each finalization pass consumes the exact immutable participant index expected
+  by the ledger; skipped or reordered participant accounts are rejected.
+- The final aggregation pass requires `processed_count == participants_count`.
+- Participant finalization and selection-pass inclusion are versioned to prevent
+  duplicate chunk inclusion.
+- Winner selection uses deterministic top-K ranking from the final reveal seed
+  and indexed participant commitment.
 - Service fee is snapshotted on each giveaway at creation.
 - Zero-winner/no-attester/no-participant paths refund the creator from the vault.
 - Giveaway accounts include an explicit layout version and reserved tail bytes

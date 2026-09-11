@@ -34,7 +34,7 @@ pub enum GiveawayError {
     #[msg("Invalid attestation: Provider receipt signature is invalid or missing")]
     InvalidAttestation,
 
-    #[msg("Settlement not ready: Upload window must end, all participants must attest, or uploads must complete")]
+    #[msg("Settlement not ready: Upload window must end or all eligible participants must attest")]
     SettlementNotReady,
 
     #[msg("Text too long: Exceeds maximum allowed length")]
@@ -45,6 +45,9 @@ pub enum GiveawayError {
 
     #[msg("Invalid winner count: Must be between 1 and 1000")]
     InvalidWinnerCount,
+
+    #[msg("Participant limit reached for this giveaway")]
+    TooManyParticipants,
 
     #[msg("Invalid duration: Duration outside allowed range")]
     InvalidDuration,
@@ -138,4 +141,7 @@ pub enum GiveawayError {
 
     #[msg("Early upload disabled: Build must enable the allow-early-upload feature")]
     EarlyUploadDisabled,
+
+    #[msg("Reveal publication not ready: Upload window must end or all eligible participants must attest")]
+    RevealPublicationNotReady,
 }

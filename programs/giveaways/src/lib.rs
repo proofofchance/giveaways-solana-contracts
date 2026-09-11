@@ -7,19 +7,21 @@
 //!
 //! ### Proof-of-Chance Model
 //! - Participants provide a lucky phrase that gets hashed on-chain
-//! - During upload window, participants upload plaintext to service provider
-//! - Provider uploads all reveals on-chain for transparent entropy generation
+//! - During the upload window, participants use a provider receipt or reveal directly on-chain
+//! - Verified reveal digests are aggregated for transparent entropy generation
 //! - Winners are selected deterministically using aggregated entropy
 //!
 //! ### Anti-Censorship Design
-//! - Participants can attest on-chain that they've uploaded their reveal
-//! - Provider must include all attested participants in reveal batch
+//! - Provider receipts may be relayed by any caller and bind the participant wallet
+//! - Participants can bypass a refusing/unavailable provider with `AttestReveal`
+//! - Provider must include all receipt-attested participants in reveal batches
 //! - If any attested participant is missing, settlement is blocked
 //!
-//! ### Manual Review System
-//! - Giveaway creators can disqualify participants after winner computation
-//! - All disqualifications are logged on-chain for transparency
-//! - Winners can be recomputed until locked by creator
+//! ### Eligibility and Finalization
+//! - Creator disqualification is restricted to the pre-settlement review window
+//! - Only the configured service-provider authority may advance finalization
+//! - Provider reveal publication waits for the deadline or every eligible attestation
+//! - The final archival scan emits winners and locks the result atomically
 //!
 //! ## Account Architecture
 //!
@@ -28,28 +30,26 @@
 //! - **Giveaway**: `["giveaway", config_pubkey, giveaway_id_le_bytes]` - Individual giveaway state
 //! - **Participant**: `["participant", giveaway_pubkey, wallet_pubkey]` - Participant data
 //! - **Vault**: `["vault", giveaway_pubkey]` - Fund custody account
-//! - **WinnersLedger**: `["winners_ledger", giveaway_pubkey]` - Winner settlement data
-//! - **FinalizationLedger**: `["finalization_ledger", giveaway_pubkey]` - Chunked winner candidate state
+//! - **WinnersLedger**: `["winners_root_v2", giveaway_pubkey]` - Winner settlement data
+//! - **FinalizationLedger**: `["finalization_root_v2", giveaway_pubkey]` - Fixed radix state
 //!
 //! ## Instruction Flow
 //!
 //! 1. **Initialize**: Set up global configuration (once per deployment)
 //! 2. **CreateGiveaway**: Creator sets up giveaway with locked funds
 //! 3. **Participate**: Participants submit proof text and proof-of-chance hash
-//! 4. **AttestUploaded**: Participants attest to off-chain reveal upload
-//! 5. **UploadReveals**: Provider uploads batch of reveals for settlement
-//! 6. **FinalizeWinners**: Process reveal-included participants in chunks and store merkle commitment when complete
-//! 7. **DisqualifyParticipant**: Creator can remove invalid entries (with audit trail)
-//! 8. **RecomputeWinners**: Legacy path disabled; eligibility changes happen before upload
-//! 9. **LockWinners**: Freeze winner set and enable settlement
-//! 10. **SettlePayoutBatch**: Pay winners in batches using merkle proofs
+//! 4. **AttestUploaded / AttestReveal**: Include a committed reveal through receipt or direct path
+//! 5. **UploadReveals**: Provider uploads receipt-attested reveal batches
+//! 6. **DisqualifyParticipant**: Creator can remove invalid entries before settlement
+//! 7. **FinalizeWinners**: Run indexed aggregation, radix selection, and archival emission passes
+//! 8. **SettlePayoutBatch**: Pay equal-value winners verified against the locked threshold
 //!
 //! ## Security Features
 //!
 //! - **PDA-based accounts**: All accounts use program-derived addresses
 //! - **Locked funds**: Creator cannot withdraw; funds only go to winners
 //! - **Transparent operations**: All actions emit events for audit trail
-//! - **Anti-censorship**: Attestation system prevents provider manipulation
+//! - **Anti-censorship**: Direct reveal and receipt relay paths remove provider liveness control
 //! - **Deterministic selection**: Same entropy always produces same winners
 
 #![allow(unexpected_cfgs)]
@@ -63,9 +63,10 @@ pub mod state;
 pub mod utils;
 
 use instructions::{
-    attest_uploaded::*, begin_upload_phase::*, create_giveaway::*, disqualify_participant::*,
-    extend_active_deadline::*, finalize_winners::*, initialize::*, lock_winners::*, participate::*,
-    recompute_winners::*, settle_giveaway::*, settle_payout_batch::*, update_service_charge::*,
+    attest_reveal::*, attest_uploaded::*, begin_upload_phase::*, close_participant::*,
+    create_giveaway::*, disqualify_participant::*, extend_active_deadline::*, finalize_winners::*,
+    initialize::*, lock_winners::*, participate::*, recompute_winners::*, settle_giveaway::*,
+    settle_no_eligible_giveaway::*, settle_payout_batch::*, update_service_charge::*,
     upload_reveals::*,
 };
 
@@ -163,10 +164,21 @@ pub mod giveaways {
         instructions::attest_uploaded::process(ctx)
     }
 
+    /// Verify and include the participant's committed reveal directly on-chain.
+    /// This path does not require a provider receipt.
+    pub fn attest_reveal(
+        ctx: Context<AttestReveal>,
+        lucky_words: String,
+        salt: Vec<u8>,
+    ) -> Result<()> {
+        instructions::attest_reveal::process(ctx, lucky_words, salt)
+    }
+
     /// Upload batch of participant reveals
     ///
     /// Provider uploads plaintext proof-of-chance data for entropy generation.
-    /// Must include all attested participants or settlement will be blocked.
+    /// Publication waits for the deadline or every eligible participant to
+    /// attest. All attested participants must be included before settlement.
     ///
     /// Accounts expected:
     /// 0. `[]` Config account
@@ -179,16 +191,16 @@ pub mod giveaways {
 
     /// Finalize winners and store merkle commitment
     ///
-    /// Processes a chunk of reveal-included participants. Once all included
-    /// reveals are processed, stores the winner merkle root on-chain for batch
-    /// settlement verification.
+    /// Provider-authorized instruction that processes a chunk of participants.
+    /// Once every participant is processed, stores the winner commitment
+    /// on-chain for batch settlement verification.
     ///
     /// Accounts expected:
     /// 0. `[]` Config account
     /// 1. `[writable]` Giveaway account
     /// 2. `[writable]` Vault account
     /// 3. `[writable]` WinnersLedger account (PDA: ["winners_ledger", giveaway])
-    /// 4. `[writable]` FinalizationLedger account (PDA: ["finalization_ledger", giveaway])
+    /// 4. `[writable]` FinalizationLedger account (PDA: ["finalization_root_v2", giveaway])
     /// 5. `[signer]` Authority
     /// 6. `[]` System program
     /// 7..N. `[writable]` Reveal-included participant accounts for this chunk
@@ -242,23 +254,35 @@ pub mod giveaways {
         instructions::lock_winners::process(ctx)
     }
 
-    /// Settle giveaway across all scenarios
+    /// Refund a giveaway that never reached winner finalization
     ///
-    /// Single instruction that handles settlement for both zero-participant
-    /// and winner scenarios. Computes winners, locks set, and handles immediate
-    /// refunds for zero-winner cases.
+    /// Handles no participants, no attesters, and expired omitted-reveal remediation
+    /// without initializing a winners ledger.
     ///
     /// Accounts expected:
     /// 0. `[]` Config account
     /// 1. `[writable]` Giveaway account
     /// 2. `[writable]` Vault account
-    /// 3. `[writable]` WinnersLedger account (PDA: ["winners_ledger", giveaway])
-    /// 4. `[signer]` Creator
-    /// 5. `[signer]` Authority (can be same as creator)
-    /// 6. `[]` System program
-    /// 7..N. `[]` All participant accounts
+    /// 3. `[signer, writable]` Creator
+    /// 4. `[signer]` Authority (can be same as creator)
     pub fn settle_giveaway(ctx: Context<SettleGiveaway>) -> Result<()> {
         instructions::settle_giveaway::process(ctx)
+    }
+
+    /// Refund a finalized giveaway with zero eligible winners
+    ///
+    /// Requires an existing winners ledger proving finalization completed with
+    /// `winners_count == 0`. This instruction never initializes the ledger.
+    ///
+    /// Accounts expected:
+    /// 0. `[]` Config account
+    /// 1. `[writable]` Giveaway account
+    /// 2. `[writable]` Vault account
+    /// 3. `[]` WinnersLedger account (PDA: ["winners_ledger", giveaway])
+    /// 4. `[signer, writable]` Creator
+    /// 5. `[signer]` Authority (can be same as creator)
+    pub fn settle_no_eligible_giveaway(ctx: Context<SettleNoEligibleGiveaway>) -> Result<()> {
+        instructions::settle_no_eligible_giveaway::process(ctx)
     }
 
     /// Process a batch of winner payouts
@@ -323,5 +347,16 @@ pub mod giveaways {
         new_service_fee_bps: u16,
     ) -> Result<()> {
         instructions::update_service_charge::process(ctx, new_service_fee_bps)
+    }
+
+    /// Close a participant account after giveaway settlement and reclaim rent
+    ///
+    /// Accounts expected:
+    /// 0. `[]` Config account
+    /// 1. `[]` Giveaway account
+    /// 2. `[writable]` Participant account
+    /// 3. `[signer, writable]` Participant wallet
+    pub fn close_participant(ctx: Context<CloseParticipant>) -> Result<()> {
+        instructions::close_participant::process(ctx)
     }
 }
